@@ -115,6 +115,102 @@ def run_fuzz(seed: int, trials: int) -> dict[str, object]:
     }
 
 
+def run_sheet_demo() -> dict[str, object]:
+    """Demonstrate the versioned 勾稽单: pending -> late supplement -> verified,
+    including cross-scope evidence rejection, rounding tolerance and negative tax."""
+    from .reconciliation import VerificationStatus
+
+    payload = (
+        '<table_row period="2025Q4" section="balance_sheet" currency="CNY" scale="million">'
+        '<metric code="ASSETS" currency="CNY" scale="million">125,400.50</metric>'
+        '<metric code="LIABILITIES" currency="CNY" scale="million">42,150.25</metric>'
+        '<metric code="EQUITY" currency="CNY" scale="million">83,250.26</metric>'
+        "</table_row>"
+        '<table_row period="2025Q4" section="income_statement" currency="CNY" scale="million">'
+        '<metric code="OPERATING_PROFIT" currency="CNY" scale="million">1,000.00</metric>'
+        '<metric code="TAX" currency="CNY" scale="million">(120.00)</metric>'
+        '<metric code="NET_INCOME" currency="CNY" scale="million">880.00</metric>'
+        "</table_row>"
+    ).encode("utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="filing_sheet_") as tmp_dir:
+        pipeline = FilingStreamPipeline(PipelineConfig(data_dir=Path(tmp_dir)))
+        try:
+            fid = "DEMO-SHEET-2025Q4"
+            pipeline.open_filing(fid, "Reconciliation Demo Corp")
+            step = 31
+            for idx in range(0, len(payload), step):
+                part = payload[idx : idx + step]
+                pipeline.ingest_chunk(fid, part, eof=(idx + step) >= len(payload))
+
+            pending_sheet = pipeline.get_reconciliation_sheet(fid)
+
+            # Cross-section / cross-period amount plugging must never testify.
+            pipeline.add_evidence(
+                fid,
+                [
+                    {"evidence_id": "DEMO-X1", "period": "2025Q3", "section": "balance_sheet",
+                     "code": "ASSETS", "source": "q3-note", "amount": "125400.50"},
+                    {"evidence_id": "DEMO-X2", "period": "2025Q4", "section": "income_statement",
+                     "code": "ASSETS", "source": "wrong-chapter", "amount": "125400.50"},
+                ],
+                reason="cross_scope_trap",
+            )
+
+            # Late supplementary disclosures arrive in two batches.
+            pipeline.add_evidence(
+                fid,
+                {"evidence": [
+                    {"evidence_id": "DEMO-B1", "period": "2025Q4", "section": "balance_sheet",
+                     "code": "ASSETS", "source": "附注五：资产明细", "amount": "125,400.50"},
+                    {"evidence_id": "DEMO-B2", "period": "2025Q4", "section": "balance_sheet",
+                     "code": "LIABILITIES", "source": "附注六：负债明细", "amount": "42,150.25"},
+                    {"evidence_id": "DEMO-B3", "period": "2025Q4", "section": "balance_sheet",
+                     "code": "EQUITY", "source": "附注七：所有者权益", "amount": "83,250.26"},
+                ]},
+                reason="late_balance_notes",
+            )
+            pipeline.add_evidence(
+                fid,
+                [
+                    {"evidence_id": "DEMO-I1", "period": "2025Q4", "section": "income_statement",
+                     "code": "OPERATING_PROFIT", "source": "附注十：营业利润"},
+                    {"evidence_id": "DEMO-I2", "period": "2025Q4", "section": "income_statement",
+                     "code": "TAX", "source": "附注十一：所得税（含负税额）", "amount": "(120.00)"},
+                    {"evidence_id": "DEMO-I3", "period": "2025Q4", "section": "income_statement",
+                     "code": "NET_INCOME", "source": "附注十二：净利润"},
+                ],
+                reason="late_income_notes",
+            )
+
+            final_sheet = pipeline.get_reconciliation_sheet(fid)
+            published = pipeline.publish_reconciliation_sheet(fid, publisher="research-demo")
+            return {
+                "command": "sheet",
+                "pending_sheet": {
+                    "sheet_version": pending_sheet["sheet_version"],
+                    "summary": pending_sheet["summary"],
+                    "conclusions": [
+                        {
+                            "conclusion_id": c["conclusion_id"],
+                            "status": c["status_code"],
+                            "status_zh": c["status_zh"],
+                            "missing_codes": c["missing_codes"],
+                            "identity_passed": c["identity_passed"],
+                            "delta": c["delta"],
+                            "tolerance": c["tolerance"],
+                        }
+                        for c in pending_sheet["conclusions"]
+                    ],
+                },
+                "final_sheet": final_sheet,
+                "publication": published["publication"],
+                "expected_verified": VerificationStatus.VERIFIED.value,
+            }
+        finally:
+            pipeline.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="filing_metric_stream",
@@ -131,6 +227,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fuzz = sub.add_parser("fuzz", help="Run cut-equivalence and malformed stream fuzzer")
     p_fuzz.add_argument("--seed", type=int, default=202611, help="Deterministic PRNG seed")
     p_fuzz.add_argument("--trials", type=int, default=6, help="Random cut trials per case")
+
+    sub.add_parser(
+        "sheet",
+        aliases=["reconcile", "reconciliation"],
+        help="Run the versioned reconciliation sheet (勾稽单) evidence demo",
+    )
 
     p_serve = sub.add_parser("serve", help="Start standard-library HTTP API server")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host address")
@@ -156,6 +258,11 @@ def main(argv: list[str] | None = None) -> int:
         result = run_fuzz(seed=args.seed, trials=args.trials)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["report"]["all_cut_equivalent"] else 1
+
+    if args.command in ("sheet", "reconcile", "reconciliation"):
+        result = run_sheet_demo()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "serve":
         data_dir = Path(args.data_dir) if args.data_dir else None

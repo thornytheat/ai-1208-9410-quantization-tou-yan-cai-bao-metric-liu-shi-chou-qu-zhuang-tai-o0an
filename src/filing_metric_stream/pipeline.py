@@ -12,6 +12,11 @@ from .figure_lexer import IncrementalFigureLexer, LexerConfig
 from .fx_unit_guard import FxUnitGuard, GuardConfig
 from .metric_fsm import FinancialMetricFSM, FsmConfig, FsmEventKind
 from .report_feeder import FeederConfig, ReportFeeder
+from .reconciliation import (
+    EvidenceStreamExtractor,
+    ReconciliationSheetService,
+    SupplementStreamParser,
+)
 from .research_db import (
     CommittedMetricRecord,
     FxRuleVersion,
@@ -46,6 +51,7 @@ class _ActivePipelineSession:
     joiner: IncrementalUtf8Joiner
     lexer: IncrementalFigureLexer
     fsm: FinancialMetricFSM
+    evidence_extractor: EvidenceStreamExtractor
     db_revision: int
 
 
@@ -68,6 +74,8 @@ class FilingStreamPipeline:
         self._guard = FxUnitGuard(self._config.guard_config)
         self._bay = AnomalousRowsBay()
         self._bench = SliceBenchSuite()
+        self._reconciliation = ReconciliationSheetService(self._db)
+        self._supplement_streams: dict[str, SupplementStreamParser] = {}
         self._lock = threading.RLock()
         self._sessions: dict[str, _ActivePipelineSession] = {}
 
@@ -86,6 +94,10 @@ class FilingStreamPipeline:
     @property
     def bench_suite(self) -> SliceBenchSuite:
         return self._bench
+
+    @property
+    def reconciliation(self) -> ReconciliationSheetService:
+        return self._reconciliation
 
     def close(self) -> None:
         self._db.close()
@@ -123,6 +135,7 @@ class FilingStreamPipeline:
                     fx_rule=active_rule,
                     config=self._config.fsm_config,
                 ),
+                evidence_extractor=EvidenceStreamExtractor(filing_id),
                 db_revision=db_session.revision,
             )
             return {
@@ -162,6 +175,7 @@ class FilingStreamPipeline:
             active_rule = self._db.get_active_fx_version()
             to_commit: list[CommittedMetricRecord] = []
             new_anomalies = []
+            inline_evidence: list = []
             rows_committed_delta = 0
             invalidated = False
             invalidation_reason = ""
@@ -181,6 +195,9 @@ class FilingStreamPipeline:
                     new_anomalies.append(entry)
 
                 tokens = sess.lexer.feed_span(span, final=env.eof)
+                inline_evidence.extend(
+                    sess.evidence_extractor.feed_tokens(tokens, final=env.eof)
+                )
                 events = sess.fsm.feed_tokens(tokens, final=env.eof)
 
                 for ev in events:
@@ -246,6 +263,17 @@ class FilingStreamPipeline:
             if new_anomalies:
                 self._db.record_anomalies([a.to_db_record() for a in new_anomalies])
 
+            reconciliation_version = 0
+            evidence_inserted = 0
+            if inline_evidence:
+                evidence_batch = self._reconciliation.append_records(
+                    filing_id,
+                    inline_evidence,
+                    reason="inline_disclosure_stream",
+                )
+                reconciliation_version = int(evidence_batch["sheet_version"])
+                evidence_inserted = int(evidence_batch["inserted"])
+
             dec_snap = sess.joiner.snapshot()
             next_status = "ACTIVE"
             if invalidated:
@@ -277,6 +305,8 @@ class FilingStreamPipeline:
                 "bytes_processed": updated_sess.bytes_processed,
                 "codepoints_processed": updated_sess.codepoints_processed,
                 "invalidation_reason": updated_sess.invalidation_reason,
+                "reconciliation_version": reconciliation_version,
+                "evidence_inserted": evidence_inserted,
             }
 
     def publish_fx_version(
@@ -329,10 +359,150 @@ class FilingStreamPipeline:
         session = self._db.get_filing_session(filing_id)
         metrics = self._db.list_metrics(filing_id)
         anomalies = self._db.list_anomalies(filing_id)
+        sheet = self._reconciliation.get_sheet_dict(filing_id)
         return {
             "session": session.to_dict(),
             "metrics_count": len(metrics),
             "metrics": [m.to_dict() for m in metrics],
             "anomalies_count": len(anomalies),
             "anomalies": [a.to_dict() for a in anomalies],
+            "reconciliation_sheet": sheet,
+            "reconciliation": sheet,
+            "sheet": sheet,
         }
+
+    # ------------------------------------------------------------------
+    # Reconciliation sheet (勾稽单) and late supplementary disclosure intake
+    # ------------------------------------------------------------------
+
+    def add_evidence(
+        self,
+        filing_id: str,
+        evidence: object,
+        *,
+        reason: str = "supplementary_disclosure",
+    ) -> dict[str, object]:
+        """Ingest structured disclosure evidence (single record, list, or batch).
+
+        Every call appends one atomic evidence batch and bumps the filing's sheet
+        version; concurrent sheet reads always see a single consistent version.
+        """
+        with self._lock:
+            return self._reconciliation.append_evidence(filing_id, evidence, reason=reason)
+
+    # Descriptive aliases for callers that prefer the domain vocabulary.
+    def add_disclosure_evidence(self, filing_id: str, evidence: object, **kwargs: object) -> dict[str, object]:
+        return self.add_evidence(filing_id, evidence, **kwargs)  # type: ignore[arg-type]
+
+    def record_evidence(self, filing_id: str, evidence: object, **kwargs: object) -> dict[str, object]:
+        return self.add_evidence(filing_id, evidence, **kwargs)  # type: ignore[arg-type]
+
+    def ingest_evidence(self, filing_id: str, evidence: object, **kwargs: object) -> dict[str, object]:
+        return self.add_evidence(filing_id, evidence, **kwargs)  # type: ignore[arg-type]
+
+    def ingest_supplement_chunk(
+        self,
+        filing_id: str,
+        payload: bytes,
+        eof: bool = False,
+    ) -> dict[str, object]:
+        """Stream a late supplementary-disclosure byte stream through the same
+        cut-invariant UTF-8/lexer/evidence pipeline, persisting extracted basis."""
+        if not isinstance(payload, (bytes, bytearray)):
+            raise TypeError("payload must be bytes")
+        raw = bytes(payload)
+        with self._lock:
+            self._db.get_filing_session(filing_id)  # raises SESSION_NOT_FOUND
+            parser = self._supplement_streams.get(filing_id)
+            if parser is None:
+                parser = SupplementStreamParser(filing_id)
+                self._supplement_streams[filing_id] = parser
+
+            records, issues = parser.feed(raw, final=eof)
+            for issue in issues:
+                entry = self._bay.quarantine(
+                    filing_id=filing_id,
+                    row_seq=0,
+                    error_code=_to_anomaly_code(issue.code.value),
+                    detail=issue.message,
+                    raw_snippet=issue.raw_hex,
+                    byte_offset=issue.byte_offset,
+                    fx_version=self._db.get_active_fx_version().version_id,
+                )
+                self._db.record_anomalies([entry.to_db_record()])
+
+            batch = {"sheet_version": 0, "inserted": 0, "duplicates": 0, "evidence_count": 0}
+            if records:
+                batch = self._reconciliation.append_records(
+                    filing_id, records, reason="late_supplement_stream"
+                )
+            return {
+                "filing_id": filing_id,
+                "status": "COMPLETED" if eof else "ACTIVE",
+                "evidence_extracted": len(records),
+                "reconciliation_version": batch["sheet_version"],
+                "evidence_inserted": batch["inserted"],
+                "duplicate_count": batch["duplicates"],
+                "decode_issues": len(issues),
+            }
+
+    def ingest_disclosure_chunk(self, filing_id: str, payload: bytes, eof: bool = False) -> dict[str, object]:
+        return self.ingest_supplement_chunk(filing_id, payload, eof=eof)
+
+    def get_reconciliation_sheet(
+        self,
+        filing_id: str,
+        version: int | None = None,
+    ) -> dict[str, object]:
+        """Return the versioned 勾稽单; ``version`` pins a historical snapshot."""
+        return self._reconciliation.get_sheet_dict(filing_id, at_version=version)
+
+    def get_sheet(self, filing_id: str, version: int | None = None) -> dict[str, object]:
+        return self.get_reconciliation_sheet(filing_id, version=version)
+
+    def list_evidence(
+        self,
+        filing_id: str,
+        version: int | None = None,
+    ) -> dict[str, object]:
+        """List visible disclosure evidence for a filing at a given sheet version."""
+        self._db.get_filing_session(filing_id)
+        records = self._db.list_evidence(filing_id, up_to_version=version)
+        effective = version if version is not None else self._db.get_latest_sheet_version(filing_id)
+        return {
+            "filing_id": filing_id,
+            "sheet_version": effective,
+            "evidence_count": len(records),
+            "evidence": [r.to_dict() for r in records],
+            "disclosures": [r.to_dict() for r in records],
+        }
+
+    def get_reconciliation(self, filing_id: str, version: int | None = None) -> dict[str, object]:
+        return self.get_reconciliation_sheet(filing_id, version=version)
+
+    def build_reconciliation_sheet(
+        self,
+        filing_id: str,
+        version: int | None = None,
+    ) -> dict[str, object]:
+        return self.get_reconciliation_sheet(filing_id, version=version)
+
+    def publish_reconciliation_sheet(
+        self,
+        filing_id: str,
+        version: int | None = None,
+        publisher: str = "research",
+    ) -> dict[str, object]:
+        """Record a publication of the current (or pinned) sheet snapshot."""
+        with self._lock:
+            return self._reconciliation.publish_sheet(
+                filing_id, at_version=version, publisher=publisher
+            )
+
+    def publish_sheet(
+        self,
+        filing_id: str,
+        version: int | None = None,
+        publisher: str = "research",
+    ) -> dict[str, object]:
+        return self.publish_reconciliation_sheet(filing_id, version=version, publisher=publisher)

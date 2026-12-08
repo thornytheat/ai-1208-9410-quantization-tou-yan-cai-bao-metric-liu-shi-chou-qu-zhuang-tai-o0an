@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -10,6 +11,8 @@ class RunSignature:
     metric_tuples: tuple[tuple[int, str, str, str, str], ...]
     anomaly_codes: tuple[str, ...]
     digest_sha256: str
+    conclusion_tuples: tuple[tuple[Any, ...], ...] = ()
+    sheet_digest_sha256: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -17,8 +20,10 @@ class RunSignature:
             "chunk_count": self.chunk_count,
             "metric_count": len(self.metric_tuples),
             "anomaly_count": len(self.anomaly_codes),
+            "conclusion_count": len(self.conclusion_tuples),
             "anomaly_codes": list(self.anomaly_codes),
             "digest_sha256": self.digest_sha256,
+            "sheet_digest_sha256": self.sheet_digest_sha256,
         }
 
 
@@ -32,6 +37,9 @@ class CutEquivalenceReport:
     mismatched_modes: tuple[str, ...] = field(default_factory=tuple)
     metric_count: int = 0
     anomaly_count: int = 0
+    conclusion_count: int = 0
+    whole_sheet_digest: str = ""
+    one_byte_sheet_digest: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -43,6 +51,9 @@ class CutEquivalenceReport:
             "mismatched_modes": list(self.mismatched_modes),
             "metric_count": self.metric_count,
             "anomaly_count": self.anomaly_count,
+            "conclusion_count": self.conclusion_count,
+            "whole_sheet_digest": self.whole_sheet_digest,
+            "one_byte_sheet_digest": self.one_byte_sheet_digest,
         }
 
 

@@ -18,9 +18,14 @@ Layer 2 (财报状态机层):
 Layer 3 (换算与勾稽校验层):
   fx_unit_guard ──▶ metric_fsm.contracts, research_db.contracts, anomalous_rows.contracts
 
+Layer 3.5 (勾稽单与证据核验层):
+  reconciliation ──▶ fx_unit_guard.identity, research_db.contracts/service,
+                      figure_lexer, unicode_join
+  (reconciliation_sheet / evidence_ledger 为同实现的模块路径别名)
+
 Layer 4 (验证与基准层):
   slice_bench   ──▶ unicode_join, figure_lexer, metric_fsm,
-                    fx_unit_guard, anomalous_rows, research_db
+                    fx_unit_guard, anomalous_rows, research_db, reconciliation
 
 Orchestration & Transport:
   pipeline.py / cli.py / server.py
@@ -55,3 +60,14 @@ Orchestration & Transport:
 - `quarantined_anomalies`：按会话记录的隔离异常及错误码。
 
 当新汇率或会计重述版本写入 `research_db` 后，`metric_fsm` 与 `fx_unit_guard` 在处理后续分片时比对会话绑定版本与当前活跃版本；若发现版本过期，则拒绝提交，将受影响行写入 `anomalous_rows` 并将该会话标记为 `INVALIDATED`。
+
+## 5. 勾稽单与披露证据核验（reconciliation）
+
+`reconciliation` 子系统在不破坏既有 DAG 的前提下，把「行内勾稽通过」提升为「带披露依据的可发布结论」：
+
+1. **共享纯规则核**：`fx_unit_guard.identity` 以声明式 `IdentityRuleSpec` 实现四条恒等式与舍入宽度计算；流式守卫与勾稽单建单共用同一判定，避免两处语义漂移。容差 = 汇率版本 `identity_tolerance` + 各参与项输入字面量末位半宽（经 `scale_factor × fx_rate` 换算到基准币），真实大额凑平仍远超信封而被隔离。
+2. **证据增量解析**：`EvidenceStreamExtractor` 是消费 `FigureToken` 的独立状态机，识别 `evidence/disclosure/supplement` 等标签族；主财报流在 `pipeline.ingest_chunk` 中把同一批 tokens 扇出给它，晚到补证则由 `SupplementStreamParser`（自带 joiner/lexer/extractor）走独立字节流。二者都建立在已证明切分等价的底层原语上。
+3. **版本化存储**：`disclosure_evidence`（`(filing_id, evidence_id)` 幂等）与 `reconciliation_sheet_versions`（每批一个单调版本）在同一写事务提交；`load_reconciliation_snapshot` 在单个只读事务内装载指标与证据。
+4. **纯函数建单**：`build_reconciliation_sheet` 按 `(row_seq, period, section)` 分组已提交指标，复用共享规则生成结论；证据链接严格要求同 scope 且目标匹配，输出 `basis / missing_codes / blockers / status / publishable` 与确定性摘要；跨 scope 的疑似凑平进入 `cross_scope_evidence`。
+5. **并发一致性**：进程内所有 SQLite 访问经 `ResearchDatabase` 的 RLock 串行化，读快照为单事务；HTTP 多线程下每个勾稽单响应的结论与依据都来自同一版本坐标。`pipeline` 的写路径额外持有编排锁，锁序固定为「pipeline 锁 → db 锁」，读路径只取 db 锁，无死锁环。
+6. **内存边界**：入库仍为逐分片流式；勾稽单按单个 filing 从 SQLite 读入并派生，不在基准热路径累积全量载荷；`slice_bench` 的切分签名把结论投影纳入 SHA-256 摘要，保证任意切分下勾稽单逐字节语义一致。

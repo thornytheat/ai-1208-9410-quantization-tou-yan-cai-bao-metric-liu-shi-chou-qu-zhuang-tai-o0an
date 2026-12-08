@@ -21,6 +21,7 @@ class GuardConfig:
     enforce_row_declared_currency: bool = False
     quantize_dp: str = "0.01"
     check_dp: str = "0.0001"
+    rounding_tolerance_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,9 @@ class NormalizedMetric:
             normalized_amount=self.normalized_amount,
             fx_version=self.fx_version,
             emit_mode=self.emit_mode.value,
+            exact_amount=self.exact_amount,
+            scale_factor=self.scale_multiplier_applied,
+            fx_rate_applied=self.fx_rate_applied,
         )
 
     def to_dict(self) -> dict[str, object]:

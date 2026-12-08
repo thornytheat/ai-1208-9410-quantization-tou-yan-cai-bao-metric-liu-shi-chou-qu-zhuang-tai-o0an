@@ -7,6 +7,7 @@ from filing_metric_stream.figure_lexer.service import parse_financial_figure
 from filing_metric_stream.metric_fsm.contracts import RawMetricItem, RawTableRow
 from filing_metric_stream.research_db.contracts import FxRuleVersion
 
+from .identity import evaluate_identity_rules, rounding_half_width
 from .contracts import (
     EmitMode,
     GuardConfig,
@@ -261,70 +262,16 @@ class FxUnitGuard:
         tolerance: Decimal,
     ) -> list[IdentityCheckResult]:
         by_code = {m.metric_code: m.exact_amount for m in metrics}
-        results: list[IdentityCheckResult] = []
-
-        # Rule 1: Balance sheet Assets = Liabilities + Equity
-        if {"ASSETS", "LIABILITIES", "EQUITY"}.issubset(by_code):
-            lhs = by_code["ASSETS"]
-            rhs = by_code["LIABILITIES"] + by_code["EQUITY"]
-            delta = abs(lhs - rhs)
-            results.append(
-                IdentityCheckResult(
-                    rule_name="BALANCE_SHEET_EQUATION",
-                    passed=delta <= tolerance,
-                    lhs_value=lhs,
-                    rhs_value=rhs,
-                    delta=delta,
-                    tolerance=tolerance,
-                )
+        half_widths = {
+            m.metric_code: rounding_half_width(
+                m.raw_amount, m.scale_multiplier_applied, m.fx_rate_applied
             )
-
-        # Rule 2: Income statement Revenue - |Cost| = GrossProfit
-        if {"REVENUE", "COST", "GROSS_PROFIT"}.issubset(by_code):
-            lhs = by_code["REVENUE"] - abs(by_code["COST"])
-            rhs = by_code["GROSS_PROFIT"]
-            delta = abs(lhs - rhs)
-            results.append(
-                IdentityCheckResult(
-                    rule_name="GROSS_PROFIT_EQUATION",
-                    passed=delta <= tolerance,
-                    lhs_value=lhs,
-                    rhs_value=rhs,
-                    delta=delta,
-                    tolerance=tolerance,
-                )
-            )
-
-        # Rule 3: Cash flow OperatingCash - |Capex| = FreeCashFlow
-        if {"OPERATING_CASH", "CAPEX", "FREE_CASH_FLOW"}.issubset(by_code):
-            lhs = by_code["OPERATING_CASH"] - abs(by_code["CAPEX"])
-            rhs = by_code["FREE_CASH_FLOW"]
-            delta = abs(lhs - rhs)
-            results.append(
-                IdentityCheckResult(
-                    rule_name="FREE_CASH_FLOW_EQUATION",
-                    passed=delta <= tolerance,
-                    lhs_value=lhs,
-                    rhs_value=rhs,
-                    delta=delta,
-                    tolerance=tolerance,
-                )
-            )
-
-        # Rule 4: OperatingProfit - |Tax| = NetIncome
-        if {"OPERATING_PROFIT", "TAX", "NET_INCOME"}.issubset(by_code):
-            lhs = by_code["OPERATING_PROFIT"] - abs(by_code["TAX"])
-            rhs = by_code["NET_INCOME"]
-            delta = abs(lhs - rhs)
-            results.append(
-                IdentityCheckResult(
-                    rule_name="NET_INCOME_EQUATION",
-                    passed=delta <= tolerance,
-                    lhs_value=lhs,
-                    rhs_value=rhs,
-                    delta=delta,
-                    tolerance=tolerance,
-                )
-            )
-
-        return results
+            for m in metrics
+        }
+        return evaluate_identity_rules(
+            section=section,
+            amounts=by_code,
+            half_widths=half_widths,
+            base_tolerance=tolerance,
+            rounding_tolerance_enabled=self._config.rounding_tolerance_enabled,
+        )

@@ -9,12 +9,15 @@ import time
 
 from .contracts import (
     CommittedMetricRecord,
+    DisclosureEvidenceRecord,
     DbErrorCode,
     FilingSessionRecord,
     FxRuleVersion,
     MetricCommitResult,
     QuarantinedAnomalyRecord,
     ResearchDbError,
+    SheetPublicationRecord,
+    SheetVersionRecord,
 )
 
 DEFAULT_RATES_TO_CNY: dict[str, Decimal] = {
@@ -137,8 +140,63 @@ class ResearchDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_anomalies_filing
                     ON quarantined_anomalies(filing_id, id);
+
+                CREATE TABLE IF NOT EXISTS disclosure_evidence (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filing_id TEXT NOT NULL,
+                    evidence_id TEXT NOT NULL,
+                    sheet_version INTEGER NOT NULL,
+                    period TEXT NOT NULL,
+                    section TEXT NOT NULL,
+                    metric_code TEXT NOT NULL DEFAULT '',
+                    rule_name TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    amount_text TEXT NOT NULL DEFAULT '',
+                    currency TEXT NOT NULL DEFAULT '',
+                    scale TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at_ms INTEGER NOT NULL,
+                    UNIQUE(filing_id, evidence_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_evidence_filing_version
+                    ON disclosure_evidence(filing_id, sheet_version, seq);
+
+                CREATE TABLE IF NOT EXISTS reconciliation_sheet_versions (
+                    filing_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    evidence_count INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (filing_id, version)
+                );
+
+                CREATE TABLE IF NOT EXISTS reconciliation_sheet_publications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filing_id TEXT NOT NULL,
+                    sheet_version INTEGER NOT NULL,
+                    publisher TEXT NOT NULL DEFAULT 'research',
+                    digest_sha256 TEXT NOT NULL DEFAULT '',
+                    published_at_ms INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sheet_publications_filing
+                    ON reconciliation_sheet_publications(filing_id, id);
                 """
             )
+            self._migrate_committed_metric_columns()
+
+    def _migrate_committed_metric_columns(self) -> None:
+        """Add fidelity columns to older committed_metrics databases (idempotent)."""
+        existing = {str(row["name"]) for row in self._conn.execute("PRAGMA table_info(committed_metrics)")}
+        for column, decl in (
+            ("exact_amount", "TEXT NOT NULL DEFAULT ''"),
+            ("scale_factor", "TEXT NOT NULL DEFAULT ''"),
+            ("fx_rate_applied", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in existing:
+                self._conn.execute(f"ALTER TABLE committed_metrics ADD COLUMN {column} {decl}")
 
     def _ensure_default_fx_version(self) -> None:
         with self._lock:
@@ -429,8 +487,9 @@ class ResearchDatabase:
                         INSERT OR IGNORE INTO committed_metrics (
                             idempotency_key, filing_id, row_seq, period, section, metric_code,
                             raw_currency, raw_scale, raw_amount, normalized_currency,
-                            normalized_amount, fx_version, emit_mode, committed_at_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            normalized_amount, fx_version, emit_mode, committed_at_ms,
+                            exact_amount, scale_factor, fx_rate_applied
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             key,
@@ -447,6 +506,9 @@ class ResearchDatabase:
                             rec.fx_version,
                             rec.emit_mode,
                             now_ms,
+                            str(rec.exact_amount) if rec.exact_amount is not None else "",
+                            str(rec.scale_factor) if rec.scale_factor is not None else "",
+                            str(rec.fx_rate_applied) if rec.fx_rate_applied is not None else "",
                         ),
                     )
                     if cursor.rowcount == 1:
@@ -521,6 +583,9 @@ class ResearchDatabase:
                     normalized_amount=Decimal(str(r["normalized_amount"])),
                     fx_version=str(r["fx_version"]),
                     emit_mode=str(r["emit_mode"]),
+                    exact_amount=Decimal(str(r["exact_amount"])) if r.keys() and "exact_amount" in r.keys() and str(r["exact_amount"]) else None,
+                    scale_factor=Decimal(str(r["scale_factor"])) if r.keys() and "scale_factor" in r.keys() and str(r["scale_factor"]) else None,
+                    fx_rate_applied=Decimal(str(r["fx_rate_applied"])) if r.keys() and "fx_rate_applied" in r.keys() and str(r["fx_rate_applied"]) else None,
                 )
                 for r in rows
             ]
@@ -548,6 +613,309 @@ class ResearchDatabase:
                 )
                 for r in rows
             ]
+
+    def append_evidence_batch(
+        self,
+        filing_id: str,
+        records: list[DisclosureEvidenceRecord],
+        reason: str = "supplement",
+    ) -> tuple[int, int, int]:
+        """Atomically append one supplementary-disclosure batch and bump the sheet version.
+
+        Returns ``(sheet_version, inserted_count, duplicate_count)``. Every record in the
+        batch is stamped with the same new ``sheet_version`` so a sheet read at that
+        version always pairs conclusions with exactly the basis visible in that version.
+        """
+        if not records:
+            current = self.get_latest_sheet_version(filing_id)
+            return current, 0, 0
+        now_ms = _now_ms()
+        inserted = 0
+        duplicates = 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                session_row = self._conn.execute(
+                    "SELECT filing_id FROM filing_sessions WHERE filing_id = ?",
+                    (filing_id,),
+                ).fetchone()
+                if session_row is None:
+                    raise ResearchDbError(
+                        DbErrorCode.SESSION_NOT_FOUND, f"Filing session not found: {filing_id}"
+                    )
+                max_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS max_ver "
+                    "FROM reconciliation_sheet_versions WHERE filing_id = ?",
+                    (filing_id,),
+                ).fetchone()
+                version = int(max_row["max_ver"]) + 1
+                for rec in records:
+                    cursor = self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO disclosure_evidence (
+                            filing_id, evidence_id, sheet_version, period, section,
+                            metric_code, rule_name, source, title, amount_text,
+                            currency, scale, note, created_at_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            filing_id,
+                            rec.evidence_id,
+                            version,
+                            rec.period,
+                            rec.section,
+                            rec.metric_code,
+                            rec.rule_name,
+                            rec.source,
+                            rec.title,
+                            rec.amount_text,
+                            rec.currency,
+                            rec.scale,
+                            rec.note,
+                            rec.created_at_ms or now_ms,
+                        ),
+                    )
+                    if cursor.rowcount == 1:
+                        inserted += 1
+                    else:
+                        duplicates += 1
+                self._conn.execute(
+                    """
+                    INSERT INTO reconciliation_sheet_versions (
+                        filing_id, version, reason, evidence_count, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (filing_id, version, reason[:200], len(records), now_ms),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return version, inserted, duplicates
+
+    def get_latest_sheet_version(self, filing_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver "
+                "FROM reconciliation_sheet_versions WHERE filing_id = ?",
+                (filing_id,),
+            ).fetchone()
+            return int(row["max_ver"]) if row else 0
+
+    def list_sheet_versions(self, filing_id: str) -> list[SheetVersionRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM reconciliation_sheet_versions
+                WHERE filing_id = ? ORDER BY version ASC
+                """,
+                (filing_id,),
+            ).fetchall()
+            return [
+                SheetVersionRecord(
+                    filing_id=str(r["filing_id"]),
+                    version=int(r["version"]),
+                    reason=str(r["reason"]),
+                    evidence_count=int(r["evidence_count"]),
+                    created_at_ms=int(r["created_at_ms"]),
+                )
+                for r in rows
+            ]
+
+    def list_evidence(
+        self,
+        filing_id: str,
+        up_to_version: int | None = None,
+    ) -> list[DisclosureEvidenceRecord]:
+        with self._lock:
+            if up_to_version is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM disclosure_evidence WHERE filing_id = ? ORDER BY seq ASC",
+                    (filing_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM disclosure_evidence
+                    WHERE filing_id = ? AND sheet_version <= ?
+                    ORDER BY seq ASC
+                    """,
+                    (filing_id, up_to_version),
+                ).fetchall()
+            return [self._row_to_evidence(r) for r in rows]
+
+    def record_sheet_publication(
+        self,
+        filing_id: str,
+        sheet_version: int,
+        digest_sha256: str,
+        publisher: str = "research",
+    ) -> SheetPublicationRecord:
+        now_ms = _now_ms()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO reconciliation_sheet_publications (
+                        filing_id, sheet_version, publisher, digest_sha256, published_at_ms
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (filing_id, sheet_version, publisher[:64], digest_sha256, now_ms),
+                )
+                self._conn.execute("COMMIT")
+                pub_id = int(cursor.lastrowid or 0)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return SheetPublicationRecord(
+            id=pub_id,
+            filing_id=filing_id,
+            sheet_version=sheet_version,
+            publisher=publisher,
+            digest_sha256=digest_sha256,
+            published_at_ms=now_ms,
+        )
+
+    def list_sheet_publications(self, filing_id: str) -> list[SheetPublicationRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM reconciliation_sheet_publications
+                WHERE filing_id = ? ORDER BY id ASC
+                """,
+                (filing_id,),
+            ).fetchall()
+            return [
+                SheetPublicationRecord(
+                    id=int(r["id"]),
+                    filing_id=str(r["filing_id"]),
+                    sheet_version=int(r["sheet_version"]),
+                    publisher=str(r["publisher"]),
+                    digest_sha256=str(r["digest_sha256"]),
+                    published_at_ms=int(r["published_at_ms"]),
+                )
+                for r in rows
+            ]
+
+    def load_reconciliation_snapshot(
+        self,
+        filing_id: str,
+        at_version: int | None = None,
+    ) -> dict[str, object]:
+        """Read session, metrics and evidence in one consistent read transaction.
+
+        The global RLock plus a single SQLite read transaction guarantee that a sheet
+        build never observes evidence from two different sheet versions.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                session_row = self._conn.execute(
+                    "SELECT * FROM filing_sessions WHERE filing_id = ?",
+                    (filing_id,),
+                ).fetchone()
+                if session_row is None:
+                    raise ResearchDbError(
+                        DbErrorCode.SESSION_NOT_FOUND, f"Filing session not found: {filing_id}"
+                    )
+                if at_version is None:
+                    vrow = self._conn.execute(
+                        "SELECT COALESCE(MAX(version), 0) AS max_ver "
+                        "FROM reconciliation_sheet_versions WHERE filing_id = ?",
+                        (filing_id,),
+                    ).fetchone()
+                    effective_version = int(vrow["max_ver"]) if vrow else 0
+                else:
+                    effective_version = int(at_version)
+
+                metric_rows = self._conn.execute(
+                    """
+                    SELECT * FROM committed_metrics
+                    WHERE filing_id = ?
+                    ORDER BY row_seq ASC, metric_code ASC
+                    """,
+                    (filing_id,),
+                ).fetchall()
+                evidence_rows = self._conn.execute(
+                    """
+                    SELECT * FROM disclosure_evidence
+                    WHERE filing_id = ? AND sheet_version <= ?
+                    ORDER BY seq ASC
+                    """,
+                    (filing_id, effective_version),
+                ).fetchall()
+                version_rows = self._conn.execute(
+                    """
+                    SELECT * FROM reconciliation_sheet_versions
+                    WHERE filing_id = ? AND version <= ?
+                    ORDER BY version ASC
+                    """,
+                    (filing_id, effective_version),
+                ).fetchall()
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            return {
+                "session": self._row_to_session(session_row),
+                "metrics": [self._row_to_metric(r) for r in metric_rows],
+                "evidence": [self._row_to_evidence(r) for r in evidence_rows],
+                "versions": [
+                    SheetVersionRecord(
+                        filing_id=str(r["filing_id"]),
+                        version=int(r["version"]),
+                        reason=str(r["reason"]),
+                        evidence_count=int(r["evidence_count"]),
+                        created_at_ms=int(r["created_at_ms"]),
+                    )
+                    for r in version_rows
+                ],
+                "sheet_version": effective_version,
+            }
+
+    def _row_to_metric(self, row: sqlite3.Row) -> CommittedMetricRecord:
+        keys = row.keys()
+        exact_raw = str(row["exact_amount"]) if "exact_amount" in keys else ""
+        scale_raw = str(row["scale_factor"]) if "scale_factor" in keys else ""
+        rate_raw = str(row["fx_rate_applied"]) if "fx_rate_applied" in keys else ""
+        return CommittedMetricRecord(
+            filing_id=str(row["filing_id"]),
+            row_seq=int(row["row_seq"]),
+            period=str(row["period"]),
+            section=str(row["section"]),
+            metric_code=str(row["metric_code"]),
+            raw_currency=str(row["raw_currency"]),
+            raw_scale=str(row["raw_scale"]),
+            raw_amount=Decimal(str(row["raw_amount"])),
+            normalized_currency=str(row["normalized_currency"]),
+            normalized_amount=Decimal(str(row["normalized_amount"])),
+            fx_version=str(row["fx_version"]),
+            emit_mode=str(row["emit_mode"]),
+            exact_amount=Decimal(exact_raw) if exact_raw else None,
+            scale_factor=Decimal(scale_raw) if scale_raw else None,
+            fx_rate_applied=Decimal(rate_raw) if rate_raw else None,
+        )
+
+    def _row_to_evidence(self, row: sqlite3.Row) -> DisclosureEvidenceRecord:
+        return DisclosureEvidenceRecord(
+            filing_id=str(row["filing_id"]),
+            evidence_id=str(row["evidence_id"]),
+            period=str(row["period"]),
+            section=str(row["section"]),
+            metric_code=str(row["metric_code"]),
+            rule_name=str(row["rule_name"]),
+            source=str(row["source"]),
+            title=str(row["title"]),
+            amount_text=str(row["amount_text"]),
+            currency=str(row["currency"]),
+            scale=str(row["scale"]),
+            note=str(row["note"]),
+            sheet_version=int(row["sheet_version"]),
+            seq=int(row["seq"]),
+            created_at_ms=int(row["created_at_ms"]),
+        )
 
     def _row_to_fx_version(self, row: sqlite3.Row) -> FxRuleVersion:
         rates = {k: Decimal(v) for k, v in json.loads(str(row["rates_json"])).items()}
