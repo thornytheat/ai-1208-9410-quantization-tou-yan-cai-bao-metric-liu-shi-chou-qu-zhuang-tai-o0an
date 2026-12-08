@@ -1,0 +1,18 @@
+{
+  "fx_version": "fx-2025Q4-v1",
+  "base_currency": "CNY",
+  "filings": [
+    {
+      "filing_id": "SH600519-2025Q4",
+      "issuer": "Guizhou Beverage Corp",
+      "fiscal_year": "2025",
+      "payload": "附注一：资产负债表核心指标。\n<table_row period=\"2025Q4\" section=\"balance_sheet\" currency=\"CNY\" scale=\"million\">\n  <metric code=\"ASSETS\" currency=\"CNY\" scale=\"million\">¥125,400.50</metric>\n  <metric code=\"LIABILITIES\" currency=\"CNY\" scale=\"million\">¥42,150.25</metric>\n  <metric code=\"EQUITY\" currency=\"CNY\" scale=\"million\">¥83,250.25</metric>\n</table_row>\n附注二：利润表及海外子公司美元披露。\n<table_row period=\"2025Q4\" section=\"income_statement\" currency=\"USD\" scale=\"thousand\">\n  <metric code=\"REVENUE\" currency=\"USD\" scale=\"thousand\">$10,000.00</metric>\n  <metric code=\"COST\" currency=\"USD\" scale=\"thousand\">(3,650.00)</metric>\n  <metric code=\"GROSS_PROFIT\" currency=\"USD\" scale=\"thousand\">$6,350.00</metric>\n</table_row>\n管理层讨论：现金储备 <metric code=\"CASH\" currency=\"HKD\" scale=\"million\">HK$500.00</metric>，对应人民币折算后计入流动性指标。"
+    },
+    {
+      "filing_id": "HK00700-2025Q4",
+      "issuer": "SouthCloud Holdings",
+      "fiscal_year": "2025",
+      "payload": "合并损益摘要：\n<table_row period=\"2025Q4\" section=\"income_statement\" currency=\"HKD\" scale=\"million\">\n  <metric code=\"REVENUE\" currency=\"HKD\" scale=\"million\">HK$8,200.00</metric>\n  <metric code=\"COST\" currency=\"HKD\" scale=\"million\">(4,100.50)</metric>\n  <metric code=\"GROSS_PROFIT\" currency=\"HKD\" scale=\"million\">HK$4,099.50</metric>\n</table_row>\n异常对账测试行（勾稽不平将被隔离）：\n<table_row period=\"2025Q4\" section=\"balance_sheet\" currency=\"CNY\" scale=\"million\">\n  <metric code=\"ASSETS\" currency=\"CNY\" scale=\"million\">1,000.00</metric>\n  <metric code=\"LIABILITIES\" currency=\"CNY\" scale=\"million\">600.00</metric>\n  <metric code=\"EQUITY\" currency=\"CNY\" scale=\"million\">350.00</metric>\n</table_row>\n恢复后正常行：\n<table_row period=\"2025Q4\" section=\"cash_flow\" currency=\"CNY\" scale=\"thousand\">\n  <metric code=\"OPERATING_CASH\" currency=\"CNY\" scale=\"thousand\">¥920,000.00</metric>\n  <metric code=\"CAPEX\" currency=\"CNY\" scale=\"thousand\">(120,000.00)</metric>\n  <metric code=\"FREE_CASH_FLOW\" currency=\"CNY\" scale=\"thousand\">¥800,000.00</metric>\n</table_row>"
+    }
+  ]
+}

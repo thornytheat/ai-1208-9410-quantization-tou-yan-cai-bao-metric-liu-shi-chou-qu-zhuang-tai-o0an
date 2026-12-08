@@ -1,0 +1,27 @@
+{
+  "service_name": "filing_metric_stream",
+  "base_currency": "CNY",
+  "default_fx_version": "fx-2025Q4-v1",
+  "fx_rates_to_cny": {
+    "CNY": "1.000000",
+    "USD": "7.245000",
+    "HKD": "0.931000"
+  },
+  "scale_multipliers": {
+    "unit": "1",
+    "thousand": "1000",
+    "million": "1000000",
+    "billion": "1000000000"
+  },
+  "identity_tolerance_cny": "0.01",
+  "feeder_limits": {
+    "max_queue_bytes": 65536,
+    "max_chunk_bytes": 16384,
+    "max_sessions": 128
+  },
+  "parser_limits": {
+    "max_token_bytes": 8192,
+    "max_nesting_depth": 6,
+    "max_row_metrics": 64
+  }
+}

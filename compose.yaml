@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18309:8000"
+    environment:
+      APP_DATA_DIR: /tmp/filing_metric_stream_data
+      FILING_BASE_CURRENCY: CNY
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
